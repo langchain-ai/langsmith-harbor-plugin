@@ -1,0 +1,48 @@
+[project]
+name = "harbor-langsmith"
+version = "0.4.1"
+description = "LangSmith plugin for Harbor jobs."
+readme = "README.md"
+license = "Apache-2.0"
+license-files = ["LICENSE"]
+authors = [{ name = "Alex Shaw", email = "alexgshaw64@gmail.com" }]
+requires-python = ">=3.12"
+dependencies = [
+    "harbor>=0.13.0",
+    "requests>=2.32.4",
+]
+
+[project.entry-points."harbor.plugins"]
+langsmith = "harbor_langsmith:LangSmithPlugin"
+
+[project.urls]
+Repository = "https://github.com/langchain-ai/langsmith-harbor-plugin"
+Issues = "https://github.com/langchain-ai/langsmith-harbor-plugin/issues"
+
+[dependency-groups]
+dev = [
+    "langsmith>=0.14.14",
+    "pytest>=8.4.1",
+    "pytest-asyncio>=1.1.0",
+    "ruff==0.15.17",
+    "ty==0.0.49",
+]
+
+[build-system]
+requires = ["uv_build>=0.10.8,<0.11.0"]
+build-backend = "uv_build"
+
+[tool.uv.build-backend]
+module-name = "harbor_langsmith"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = ["--strict-markers", "--strict-config"]
+markers = ["unit: fast tests with no external dependencies"]
+asyncio_mode = "auto"
+
+[tool.ruff.lint.isort]
+known-first-party = ["harbor_langsmith"]
+
+[tool.ty.rules]
+all = "error"
