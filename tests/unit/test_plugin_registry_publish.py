@@ -97,8 +97,10 @@ def test_publishes_parent_env_keyed_by_context_id_at_agent_start(
     plugin._handle_event_sync(_event(TrialEvent.AGENT_START, cid, cfg, agent_ts))
 
     published = nesting.parent_env(cid)
-    root_id = plugin._stable_uuid(cfg.job_id, "trial", "t1")
-    agent_id = plugin._stable_uuid(cfg.job_id, "trial", "t1", "phase", "agent-start")
+    root_id = plugin._stable_uuid(cfg.job_id, "trial", "t1", cid)
+    agent_id = plugin._stable_uuid(
+        cfg.job_id, "trial", "t1", cid, "phase", "agent-start"
+    )
     expected = (
         f"{plugin._dotted_segment(root_ts, root_id)}."
         f"{plugin._dotted_segment(agent_ts, agent_id)}"
