@@ -282,10 +282,19 @@ class LangSmithPlugin(BaseJobPlugin):
                 example_ids[configured_task_name.split("/")[-1]] = example_id
         return example_ids
 
+    @staticmethod
+    def _trial_key(event: TrialHookEvent) -> tuple[Any, ...]:
+        """Identify one attempt of a trial for run ids.
+
+        Harbor retries a failed trial under the same trial name, but each attempt is a
+        new ``Trial`` with its own id. Keying on the name alone gave every attempt the
+        first attempt's run, which LangSmith had already closed, so the retry's outputs
+        and reward feedback were dropped.
+        """
+        return (event.config.job_id, "trial", event.config.trial_name, event.trial_id)
+
     def _create_root_run(self, event: TrialHookEvent) -> None:
-        run_id = self._stable_uuid(
-            event.config.job_id, "trial", event.config.trial_name
-        )
+        run_id = self._stable_uuid(*self._trial_key(event))
         self._run_ids[event.config.trial_name] = run_id
         self._run_started_at[event.trial_name] = event.timestamp
         reference_example_id = self._example_ids.get(
@@ -321,13 +330,7 @@ class LangSmithPlugin(BaseJobPlugin):
             self._create_root_run(event)
             parent_run_id = self._run_ids[event.config.trial_name]
 
-        run_id = self._stable_uuid(
-            event.config.job_id,
-            "trial",
-            event.config.trial_name,
-            "phase",
-            event.event.value,
-        )
+        run_id = self._stable_uuid(*self._trial_key(event), "phase", event.event.value)
         self._phase_run_ids[(event.config.trial_name, event.event)] = run_id
         self._phase_started_at[(event.trial_name, event.event)] = event.timestamp
         payload = {
@@ -521,9 +524,7 @@ class LangSmithPlugin(BaseJobPlugin):
         parent. The trial run is a ``chain``, so the usage is attached to a dedicated
         llm child; its totals surface on the trial run and the experiment token columns.
         """
-        run_id = self._stable_uuid(
-            event.config.job_id, "trial", event.config.trial_name, "usage"
-        )
+        run_id = self._stable_uuid(*self._trial_key(event), "usage")
         result = event.result
         start = result.started_at if result and result.started_at else event.timestamp
         end = result.finished_at if result and result.finished_at else event.timestamp
