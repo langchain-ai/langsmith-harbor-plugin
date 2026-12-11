@@ -1,3 +1,4 @@
+import json
 import logging
 from datetime import datetime, timezone
 from unittest.mock import MagicMock, patch
@@ -620,3 +621,42 @@ def test_request_does_not_retry_non_transient_langsmith_failures():
         plugin._request("POST", "/examples", json={}, ok_statuses={200})
 
     request.assert_called_once()
+
+
+def _criteria_feedback(tmp_path, details):
+    verifier = tmp_path / "verifier"
+    verifier.mkdir()
+    if details is not None:
+        (verifier / "reward-details.json").write_text(json.dumps(details))
+    plugin = LangSmithPlugin(api_key="test-key")
+    with patch.object(plugin, "_request") as request:
+        plugin._create_criteria_feedback("trial-run", tmp_path)
+    return [c.kwargs["json"] for c in request.call_args_list]
+
+
+@pytest.mark.unit
+def test_criteria_feedback_records_share_of_rubric_criteria_met(tmp_path):
+    details = {
+        "reward": {
+            "score": 0.0,
+            "kind": "llm",
+            "criteria": [
+                {"name": f"c-{i}", "value": v} for i, v in enumerate([1, 1, 0, 1.0])
+            ],
+        },
+        "format": {"score": 1.0},
+    }
+
+    feedback = _criteria_feedback(tmp_path, details)
+
+    assert [(f["run_id"], f["key"], f["score"], f["comment"]) for f in feedback] == [
+        ("trial-run", "reward_criteria_met", 0.75, "3 of 4 criteria met")
+    ]
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "details", [None, ["not", "a", "dict"], {"reward": {"criteria": []}}]
+)
+def test_criteria_feedback_skips_trials_without_rubric_criteria(tmp_path, details):
+    assert _criteria_feedback(tmp_path, details) == []

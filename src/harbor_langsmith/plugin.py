@@ -5,6 +5,7 @@ import os
 import time
 import tomllib
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any, override
 from uuid import NAMESPACE_URL, uuid4, uuid5
 
@@ -22,6 +23,8 @@ logger = logging.getLogger(__name__)
 
 _LANGSMITH_RUNNER_METADATA = {"ls_runner": "harbor"}
 _RETRYABLE_STATUS_CODES = frozenset({408, 429, *range(500, 600)})
+# Per-criterion results that rewardkit graders write next to reward.json.
+_REWARD_DETAILS = Path("verifier") / "reward-details.json"
 
 
 class LangSmithPlugin(BaseJobPlugin):
@@ -455,6 +458,15 @@ class LangSmithPlugin(BaseJobPlugin):
         if result is not None:
             self._finish_phase_runs(result)
             self._create_feedback(run_id, result)
+            if result.verifier_result is not None:
+                try:
+                    self._create_criteria_feedback(run_id, trial_dir)
+                except Exception:
+                    # Extra scores are best effort; still release the trial below.
+                    logger.warning(
+                        "LangSmith plugin failed to record rubric criteria",
+                        exc_info=True,
+                    )
 
         # Release the per-trial parent handle and start-time bookkeeping so the
         # process registry / dicts do not grow unbounded across a long job.
@@ -591,6 +603,52 @@ class LangSmithPlugin(BaseJobPlugin):
                 },
                 ok_statuses={200, 201, 409},
             )
+
+    def _create_criteria_feedback(self, run_id: str, trial_dir: Path) -> None:
+        """Record the share of rubric criteria met for each rubric-graded reward.
+
+        A rubric reward such as Harvey LAB's is 1 only when every criterion passes,
+        which few trials reach, so on a small task set it barely separates agents.
+        The share of criteria met (Harvey's criterion pass rate) is recorded beside it
+        as ``<reward>_criteria_met``.
+        """
+        for key, (met, total) in self._criteria_counts(trial_dir).items():
+            feedback_key = f"{key}_criteria_met"
+            self._request(
+                "POST",
+                "/feedback",
+                json={
+                    "id": self._stable_uuid(run_id, "feedback", feedback_key),
+                    "run_id": run_id,
+                    "key": feedback_key,
+                    "score": met / total,
+                    "comment": f"{met} of {total} criteria met",
+                    "feedback_source_type": "api",
+                },
+                ok_statuses={200, 201, 409},
+            )
+
+    @staticmethod
+    def _criteria_counts(trial_dir: Path) -> dict[str, tuple[int, int]]:
+        """Count met criteria per reward in rewardkit's ``reward-details.json``.
+
+        A criterion counts as met when its value reaches 1. Rewards without a
+        criteria list, and a missing or unreadable file, are skipped.
+        """
+        try:
+            details = json.loads((trial_dir / _REWARD_DETAILS).read_text())
+        except (OSError, ValueError):
+            return {}
+        if not isinstance(details, dict):
+            return {}
+        counts: dict[str, tuple[int, int]] = {}
+        for key, reward in details.items():
+            criteria = reward.get("criteria") if isinstance(reward, dict) else None
+            values = [c.get("value") for c in criteria or () if isinstance(c, dict)]
+            values = [v for v in values if isinstance(v, (int, float))]
+            if values:
+                counts[key] = (sum(v >= 1 for v in values), len(values))
+        return counts
 
     @staticmethod
     def _split_model_name(model_name: str) -> tuple[str | None, str]:
