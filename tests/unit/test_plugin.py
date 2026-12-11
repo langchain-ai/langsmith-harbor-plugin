@@ -8,6 +8,7 @@ import pytest
 import requests
 
 from harbor_langsmith import nesting
+from harbor.models.job.config import RetryConfig
 from harbor.trial.hooks import TrialEvent
 from harbor_langsmith.plugin import LangSmithPlugin
 
@@ -662,7 +663,7 @@ def test_criteria_feedback_skips_trials_without_rubric_criteria(tmp_path, detail
     assert _criteria_feedback(tmp_path, details) == []
 
 
-def _attempt_event(kind, trial_id):
+def _attempt_event(kind, trial_id, error=None):
     event = MagicMock()
     event.event = kind
     event.trial_id = trial_id
@@ -670,7 +671,12 @@ def _attempt_event(kind, trial_id):
     event.task_name = "task"
     event.config.job_id = "job-1"
     event.config.trial_name = "trial-name"
+    event.timestamp = datetime.now(timezone.utc)
+    event.result.finished_at = None
     event.result.exception_info = None
+    event.result.recorded_exceptions.return_value = (
+        [MagicMock(exception_type=error)] if error else []
+    )
     event.result.compute_token_cost_totals.return_value = (None, None, None, None)
     event.result.verifier_result.rewards = {"reward": 1.0}
     return event
@@ -705,3 +711,76 @@ def test_retried_trial_records_each_attempt_on_its_own_run(monkeypatch):
     assert len(set(roots)) == 2
     assert patched == roots
     assert scored == roots
+
+
+def _run_attempts(monkeypatch, errors, *, max_retries=1, snapshot=None):
+    plugin = LangSmithPlugin(api_key="test-key")
+    plugin._experiment_id = "exp"
+    plugin._example_ids = {"task": "example-1"}
+    plugin._retry = RetryConfig(max_retries=max_retries)
+    monkeypatch.setattr(plugin, "_trial_metadata", lambda event: {})
+    monkeypatch.setattr(plugin, "_trial_outputs", lambda result: {})
+    monkeypatch.setattr(plugin, "_finish_phase_runs", lambda result: None)
+    monkeypatch.setattr(
+        "harbor_langsmith.workspace_files.build_snapshot", lambda d: snapshot
+    )
+    with patch.object(plugin, "_request") as request:
+        for error in errors:
+            trial_id = uuid4()
+            plugin._handle_event_sync(_attempt_event(TrialEvent.START, trial_id))
+            plugin._handle_event_sync(_attempt_event(TrialEvent.END, trial_id, error))
+    return plugin, request.call_args_list
+
+
+def _closing_links(calls):
+    """Return each closing update's example link, in order."""
+    links = []
+    for c in calls:
+        if c.args[0] == "PATCH":
+            links.append(c.kwargs["json"].get("reference_example_id"))
+        elif c.args[1] == "/runs/multipart":
+            for name, (_, body, _) in c.kwargs["files"]:
+                if name.count(".") == 1 and name.startswith("patch."):
+                    links.append(json.loads(body).get("reference_example_id"))
+    return links
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("snapshot", [None, {"files": []}])
+def test_only_the_attempt_harbor_keeps_is_linked_to_the_example(monkeypatch, snapshot):
+    """A retried attempt stays in the experiment, but only the kept one counts as a
+    repetition of the task."""
+    _, calls = _run_attempts(
+        monkeypatch, ["EnvironmentStartTimeoutError", None], snapshot=snapshot
+    )
+
+    posts = [c.kwargs["json"] for c in calls if c.args[1] == "/runs"]
+    assert [p["extra"]["metadata"]["harbor_attempt"] for p in posts] == [0, 1]
+    assert all("reference_example_id" not in p for p in posts)
+    assert _closing_links(calls) == [None, "example-1"]
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("error", "max_retries"),
+    [("AgentTimeoutError", 1), ("EnvironmentStartTimeoutError", 0)],
+)
+def test_failed_attempt_harbor_will_not_retry_is_linked(
+    monkeypatch, error, max_retries
+):
+    _, calls = _run_attempts(monkeypatch, [error], max_retries=max_retries)
+
+    assert _closing_links(calls) == ["example-1"]
+
+
+@pytest.mark.unit
+def test_job_end_warns_when_linked_attempt_differs_from_kept(monkeypatch, caplog):
+    plugin, _ = _run_attempts(monkeypatch, [None])
+    job_result = MagicMock(
+        trial_results=[MagicMock(trial_name="trial-name", id=uuid4())]
+    )
+
+    with caplog.at_level(logging.WARNING):
+        plugin._warn_on_link_mismatch(job_result)
+
+    assert "trial-name" in caplog.text

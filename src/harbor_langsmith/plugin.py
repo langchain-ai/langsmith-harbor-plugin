@@ -12,6 +12,7 @@ from uuid import NAMESPACE_URL, uuid4, uuid5
 import requests
 
 from harbor.job import Job
+from harbor.models.job.config import RetryConfig
 from harbor.models.job.plugin import BaseJobPlugin
 from harbor.models.job.result import JobResult
 from harbor.trial.hooks import TrialEvent, TrialHookEvent
@@ -81,9 +82,15 @@ class LangSmithPlugin(BaseJobPlugin):
         # parent handle for in-process adapters (see _publish_agent_parent).
         self._run_started_at: dict[str, datetime] = {}
         self._phase_started_at: dict[tuple[str, TrialEvent], datetime] = {}
+        # Harbor retries a failed trial under the same name. Count attempts per name
+        # so only the attempt Harbor keeps is linked to the task's example.
+        self._retry = RetryConfig()
+        self._attempts: dict[str, int] = {}
+        self._linked: dict[str, list[str]] = {}
 
     @override
     async def on_job_start(self, job: Job) -> None:
+        self._retry = job.config.retry
         await asyncio.to_thread(self._setup, job)
         job.on_trial_started(self._handle_event)
         job.on_environment_started(self._handle_event)
@@ -94,6 +101,7 @@ class LangSmithPlugin(BaseJobPlugin):
 
     @override
     async def on_job_end(self, job_result: JobResult) -> None:
+        self._warn_on_link_mismatch(job_result)
         if self._experiment_id is None or not self._owns_experiment:
             return
         try:
@@ -113,6 +121,20 @@ class LangSmithPlugin(BaseJobPlugin):
                 raise
             logger.warning(
                 "LangSmith plugin failed to close the experiment", exc_info=True
+            )
+
+    def _warn_on_link_mismatch(self, job_result: JobResult) -> None:
+        """Warn when the attempts linked to examples differ from the ones Harbor kept."""
+        kept = {r.trial_name: str(r.id) for r in job_result.trial_results}
+        off = sorted(
+            name
+            for name, ids in self._linked.items()
+            if name in kept and ids != [kept[name]]
+        )
+        if off:
+            logger.warning(
+                "LangSmith example links differ from Harbor's kept attempts for %s",
+                ", ".join(off),
             )
 
     def _setup(self, job: Any) -> None:
@@ -198,6 +220,8 @@ class LangSmithPlugin(BaseJobPlugin):
         if self._experiment_id is None:
             return
         if event.event == TrialEvent.START:
+            name = event.config.trial_name
+            self._attempts[name] = self._attempts.get(name, -1) + 1
             self._create_root_run(event)
             return
         if event.event in {
@@ -297,9 +321,8 @@ class LangSmithPlugin(BaseJobPlugin):
         run_id = self._stable_uuid(*self._trial_key(event))
         self._run_ids[event.config.trial_name] = run_id
         self._run_started_at[event.trial_name] = event.timestamp
-        reference_example_id = self._example_ids.get(
-            event.task_name
-        ) or self._example_ids.get(event.task_name.split("/")[-1])
+        metadata = self._trial_metadata(event)
+        metadata["harbor_attempt"] = self._attempts.get(event.config.trial_name, 0)
         payload = {
             "id": run_id,
             "name": event.config.trial_name,
@@ -314,14 +337,9 @@ class LangSmithPlugin(BaseJobPlugin):
             },
             "start_time": self._format_time(event.timestamp),
             "session_id": self._experiment_id,
-            "reference_example_id": reference_example_id,
             "tags": ["harbor", "harbor-trial"],
-            "extra": {
-                "metadata": self._trial_metadata(event),
-            },
+            "extra": {"metadata": metadata},
         }
-        if payload["reference_example_id"] is None:
-            payload.pop("reference_example_id")
         self._request("POST", "/runs", json=payload, ok_statuses={200, 201, 409})
 
     def _create_phase_run(self, event: TrialHookEvent) -> None:
@@ -436,6 +454,15 @@ class LangSmithPlugin(BaseJobPlugin):
                 f"{result.exception_info.exception_type}: "
                 f"{result.exception_info.exception_message}"
             )
+        # Link the example in the update that closes the run: LangSmith rejects a
+        # second update once the run has ended.
+        if not self._will_retry(event):
+            self._linked.setdefault(event.config.trial_name, []).append(
+                str(event.trial_id)
+            )
+            self._attempts.pop(event.config.trial_name, None)
+            if example_id := self._example_id(event):
+                payload["reference_example_id"] = example_id
         # Harbor scrubs secrets from trial files before END but not CANCEL, and a
         # cancelled trial emits END afterward, so upload (and forget) only on END.
         started_at = (
@@ -481,6 +508,39 @@ class LangSmithPlugin(BaseJobPlugin):
             TrialEvent.VERIFICATION_START,
         ):
             self._phase_started_at.pop((trial_name, phase), None)
+
+    def _will_retry(self, event: TrialHookEvent) -> bool:
+        """Predict Harbor's retry decision, which it makes after this hook runs.
+
+        An attempt Harbor retries stays in the experiment but unlinked, so it does not
+        count as a repetition of the task.
+        """
+        if event.event != TrialEvent.END or event.result is None:
+            return False
+        errors = self._recorded_exceptions(event.result)
+        attempt = self._attempts.get(event.config.trial_name, 0)
+        retryable = all(self._is_retryable(e.exception_type) for e in errors)
+        return bool(errors) and retryable and attempt < self._retry.max_retries
+
+    @staticmethod
+    def _recorded_exceptions(result: Any) -> list[Any]:
+        # Harbor before `recorded_exceptions` retried on the trial exception alone.
+        if hasattr(result, "recorded_exceptions"):
+            return result.recorded_exceptions()
+        return [result.exception_info] if result.exception_info is not None else []
+
+    def _is_retryable(self, exception_type: str) -> bool:
+        if hasattr(self._retry, "is_retryable"):
+            return self._retry.is_retryable(exception_type)
+        if exception_type in (self._retry.exclude_exceptions or ()):
+            return False
+        include = self._retry.include_exceptions
+        return not include or exception_type in include
+
+    def _example_id(self, event: TrialHookEvent) -> str | None:
+        return self._example_ids.get(event.task_name) or self._example_ids.get(
+            event.task_name.split("/")[-1]
+        )
 
     def _finish_with_workspace_files(
         self,
